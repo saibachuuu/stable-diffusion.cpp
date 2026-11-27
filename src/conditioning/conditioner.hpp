@@ -1983,6 +1983,14 @@ struct LLMEmbedder : public Conditioner {
     std::shared_ptr<T5Runner> byt5;
     std::shared_ptr<PH3ImageTextConnectorRunner> ph3_connector;
 
+    // Tap-hidden dump for external projection (GGUF-eco TE, e.g. celeb-mlp).
+    // dump_tap >= 0: out_layers forced to {dump_tap + 1} (1-based), connector
+    // skipped, raw hidden saved to dump_tap_path (fp32 LE [n_token, hidden])
+    // plus a .json sidecar. -1 = off (default, zero behavior change).
+    int dump_tap = -1;
+    std::string dump_tap_path;
+    bool allow_missing_connector_ = false;
+
     bool supports_prompt_images() const override {
         return llm->supports_prompt_images();
     }
@@ -1993,8 +2001,9 @@ struct LLMEmbedder : public Conditioner {
                 const std::string prefix                            = "",
                 bool enable_vision                                  = false,
                 std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
-                const TokenizerConfig& tokenizers                   = {})
-        : version(version) {
+                const TokenizerConfig& tokenizers                   = {},
+                      bool allow_missing_connector                        = false)
+        : version(version), allow_missing_connector_(allow_missing_connector) {
         if (!tokenizers.has(TokenizerConfig::MAIN)) {
             if (sd_version_is_lens(version)) {
                 throw std::runtime_error("Lens requires an external GPT-OSS tokenizer.json; pass --tokenizer FILE or set the tokenizer context option");
@@ -2053,7 +2062,7 @@ struct LLMEmbedder : public Conditioner {
                     throw std::runtime_error("The P-H3-Image text connector requires the Qwen3-VL-4B text encoder");
                 }
                 ph3_connector = std::make_shared<PH3ImageTextConnectorRunner>(backend, tensor_storage_map, weight_manager);
-            } else if (llm->config.hidden_size == 2560) {
+            } else if (llm->config.hidden_size == 2560 && !allow_missing_connector_) {
                 throw std::runtime_error(
                     sd_format("%s with Qwen3-VL-4B requires the P-H3-Image text connector; "
                               "pass it with --embeddings-connectors or use the MiniMax-H3 Qwen3-VL-32B text encoder",
@@ -2440,7 +2449,32 @@ struct LLMEmbedder : public Conditioner {
             LOG_ERROR("LLM prompt encoding failed");
             return {};
         }
-        if (ph3_connector) {
+        if (dump_tap >= 0 && sd_version_is_minimax_h3(version)) {
+            // Save raw tap hidden for external projection; skip connector.
+            // Layout: fp32 LE [n_token, hidden] + .json sidecar.
+            int64_t n_tok = hidden_states.shape().size() > 1 ? hidden_states.shape()[1] : 1;
+            int64_t hid = hidden_states.shape()[0];
+            FILE* f = fopen(dump_tap_path.c_str(), "wb");
+            if (f) {
+                fwrite(hidden_states.data(), sizeof(float),
+                       (size_t)hidden_states.numel(), f);
+                fclose(f);
+                char meta[512];
+                snprintf(meta, sizeof(meta),
+                         "{\"n_tokens\":%lld,\"hidden\":%lld,\"tap\":%d,\"arch\":\"qwen3vl\"}",
+                         (long long)n_tok, (long long)hid, dump_tap);
+                FILE* jf = fopen((dump_tap_path + ".json").c_str(), "w");
+                if (jf) {
+                    fputs(meta, jf);
+                    fclose(jf);
+                }
+                LOG_INFO("dumped tap-%d hidden [%lld x %lld] to %s", dump_tap,
+                         (long long)n_tok, (long long)hid, dump_tap_path.c_str());
+            } else {
+                LOG_ERROR("cannot open dump path %s", dump_tap_path.c_str());
+                return {};
+            }
+        } else if (ph3_connector) {
             hidden_states = ph3_connector->compute(n_threads, hidden_states);
             if (hidden_states.empty()) {
                 return {};
@@ -2606,6 +2640,10 @@ struct LLMEmbedder : public Conditioner {
             prompt_template_encode_start_idx = 0;
             // The final tap is normalized; LLMRunner exposes it at num_layers + 1.
             out_layers        = ph3_connector ? std::set<int>{13, 19, 25, 31, 37} : std::set<int>{50};
+            if (dump_tap >= 0) {
+                // External-projection dump: single raw tap, no connector.
+                out_layers = std::set<int>{dump_tap + 1};
+            }
             prompt_attn_range = {0, 0};
 
             if (llm->enable_vision) {
