@@ -2055,14 +2055,14 @@ struct LLMEmbedder : public Conditioner {
                                                "text_encoders.llm",
                                                enable_vision,
                                                weight_manager);
-        if (sd_version_is_minimax_h3(version)) {
+        if (sd_version_is_minimax_h3(version) && !allow_missing_connector_) {
             const bool has_ph3_connector = tensor_storage_map.count(std::string(PH3ImageTextConnectorRunner::prefix) + ".proj.weight") != 0;
             if (has_ph3_connector) {
                 if (llm->config.num_layers != 36 || llm->config.hidden_size != 2560) {
                     throw std::runtime_error("The P-H3-Image text connector requires the Qwen3-VL-4B text encoder");
                 }
                 ph3_connector = std::make_shared<PH3ImageTextConnectorRunner>(backend, tensor_storage_map, weight_manager);
-            } else if (llm->config.hidden_size == 2560 && !allow_missing_connector_) {
+            } else if (llm->config.hidden_size == 2560) {
                 throw std::runtime_error(
                     sd_format("%s with Qwen3-VL-4B requires the P-H3-Image text connector; "
                               "pass it with --embeddings-connectors or use the MiniMax-H3 Qwen3-VL-32B text encoder",
