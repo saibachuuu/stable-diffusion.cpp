@@ -2,7 +2,7 @@
 //
 // Usage:
 //   sdcpp-te --model <te.safetensors|te.gguf> [--tokenizer tok.json]
-//            --tap 24 --prompt "..." --out hidden.bin [--threads N]
+//            --tap 24 --prompt "..." --out hidden.bin [--image ref.png ...] [--threads N]
 //
 // Output: hidden.bin (fp32 LE [n_token, hidden]) + hidden.bin.json sidecar.
 // The hidden tensor is the raw tap output (no final norm); Python applies
@@ -10,7 +10,9 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include "ggml.h"
 #include "ggml-cuda.h"
@@ -20,11 +22,15 @@
 #include "model_loader.h"
 #include "model_manager.h"
 #include "tokenizers/tokenizer_config.h"
+#include "core/util.h"
+
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
 
 namespace fs = std::filesystem;
 
 static void usage() {
-    printf("usage: sdcpp-te --model FILE [--tokenizer FILE] --tap N --prompt TEXT --out FILE [--threads N]\n");
+    printf("usage: sdcpp-te --model FILE [--tokenizer FILE] --tap N --prompt TEXT --out FILE [--image FILE ...] [--threads N]\n");
 }
 
 int main(int argc, char** argv) {
@@ -32,6 +38,7 @@ int main(int argc, char** argv) {
     setvbuf(stderr, NULL, _IONBF, 0);
     fprintf(stderr, "sdcpp-te: start\n");
     std::string model, tokenizer_path, prompt, out;
+    std::vector<std::string> image_paths;
     int tap = 24, threads = 8;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -52,6 +59,8 @@ int main(int argc, char** argv) {
             prompt = need("--prompt");
         } else if (a == "--out") {
             out = need("--out");
+        } else if (a == "--image") {
+            image_paths.push_back(need("--image"));
         } else if (a == "--threads") {
             threads = std::stoi(need("--threads"));
         } else {
@@ -136,8 +145,27 @@ int main(int argc, char** argv) {
 
     embedder->dump_tap      = tap;
     embedder->dump_tap_path = out;
+    std::vector<sd::Tensor<float>> ref_images;
+    ref_images.reserve(image_paths.size());
+    for (const auto& image_path : image_paths) {
+        int width = 0, height = 0, channels = 0;
+        std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
+            stbi_load(image_path.c_str(), &width, &height, &channels, 3), stbi_image_free);
+        if (!pixels) {
+            fprintf(stderr, "sdcpp-te: image load failed: %s (%s)\n",
+                    image_path.c_str(), stbi_failure_reason());
+            return 1;
+        }
+        ref_images.push_back(sd_image_to_tensor({static_cast<uint32_t>(width),
+                                                 static_cast<uint32_t>(height), 3,
+                                                 pixels.get()}));
+    }
+
     ConditionerParams params;
     params.text = prompt;
+    if (!ref_images.empty()) {
+        params.ref_images = &ref_images;
+    }
     SDCondition cond =
         embedder->get_learned_condition(threads, params);
     (void)cond;
