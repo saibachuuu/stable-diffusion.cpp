@@ -455,7 +455,7 @@ namespace LLM {
                 // checkpoint names the three deepstack mergers explicitly.
                 // Detect those keys instead of assuming the newer HF block map.
                 std::set<int> deepstack_mergers;
-                const std::string deepstack_prefix = prefix + ".model.visual.deepstack_merger_list.";
+                const std::string deepstack_prefix = prefix + "model.visual.deepstack_merger_list.";
                 for (const auto& [name, tensor] : tensor_storage_map) {
                     GGML_UNUSED(tensor);
                     if (!starts_with(name, deepstack_prefix)) {
