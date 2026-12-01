@@ -451,31 +451,7 @@ namespace LLM {
                 config.vision.num_layers = detected_vision_layers;
             }
             if (arch == LLMArch::QWEN3_VL) {
-                // Comfy's MiniMax H3 4B vision tower has 24 blocks but its
-                // checkpoint names the three deepstack mergers explicitly.
-                // Detect those keys instead of assuming the newer HF block map.
-                std::set<int> deepstack_mergers;
-                const std::string deepstack_prefix = prefix + "model.visual.deepstack_merger_list.";
-                for (const auto& [name, tensor] : tensor_storage_map) {
-                    GGML_UNUSED(tensor);
-                    if (!starts_with(name, deepstack_prefix)) {
-                        continue;
-                    }
-                    const auto suffix = name.substr(deepstack_prefix.size());
-                    const auto dot = suffix.find('.');
-                    if (dot != std::string::npos) {
-                        const auto index = suffix.substr(0, dot);
-                        if (!index.empty() && std::all_of(index.begin(), index.end(), [](unsigned char c) { return std::isdigit(c); })) {
-                            deepstack_mergers.insert(std::stoi(index));
-                        }
-                    }
-                }
-                if (!deepstack_mergers.empty()) {
-                    config.vision.deepstack_visual_indexes.clear();
-                    for (int index : deepstack_mergers) {
-                        config.vision.deepstack_visual_indexes.push_back(index);
-                    }
-                } else if (config.vision.num_layers == 24) {
+                if (config.vision.num_layers == 24) {
                     config.vision.deepstack_visual_indexes = {5, 11, 17};
                 } else if (config.vision.num_layers == 27) {
                     config.vision.deepstack_visual_indexes = {8, 16, 24};

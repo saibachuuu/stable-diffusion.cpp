@@ -2,19 +2,21 @@
 //
 // Usage:
 //   sdcpp-te --model <te.safetensors|te.gguf> [--tokenizer tok.json]
-//            --tap 24 --prompt "..." --out hidden.bin [--image ref.png ...] [--threads N]
+//            --tap 24 --prompt "..." --out hidden.bin [--image ref.png]... [--threads N] [--verbose]
 //
 // Output: hidden.bin (fp32 LE [n_token, hidden]) + hidden.bin.json sidecar.
 // The hidden tensor is the raw tap output (no final norm); Python applies
 // the celeb-mlp projection (see te_sdcpp.apply_celeb_projection).
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
-#include <cstring>
-#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "ggml.h"
+#include "stable-diffusion.h"
 #include "ggml-cuda.h"
 
 #include "conditioning/conditioner.hpp"
@@ -27,16 +29,12 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 
-namespace fs = std::filesystem;
-
 static void usage() {
-    printf("usage: sdcpp-te --model FILE [--tokenizer FILE] --tap N --prompt TEXT --out FILE [--image FILE ...] [--threads N]\n");
+    printf("usage: sdcpp-te --model FILE [--tokenizer FILE] --tap N --prompt TEXT --out FILE [--image FILE]... [--threads N] [--verbose]\n");
 }
 
 int main(int argc, char** argv) {
-    setvbuf(stdout, NULL, _IONBF, 0);
-    setvbuf(stderr, NULL, _IONBF, 0);
-    fprintf(stderr, "sdcpp-te: start\n");
+    bool verbose = false;
     std::string model, tokenizer_path, prompt, out;
     std::vector<std::string> image_paths;
     int tap = 24, threads = 8;
@@ -63,6 +61,8 @@ int main(int argc, char** argv) {
             image_paths.push_back(need("--image"));
         } else if (a == "--threads") {
             threads = std::stoi(need("--threads"));
+        } else if (a == "--verbose") {
+            verbose = true;
         } else {
             usage();
             return 1;
@@ -73,59 +73,73 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    ggml_backend_t backend = ggml_backend_cuda_init(0);
-    fprintf(stderr, "sdcpp-te: cuda init done backend=%p\n", (void*)backend);
-    if (!backend) {
-        printf("sdcpp-te: CUDA backend unavailable, using CPU\n");
-        backend = sd_backend_cpu_init();
+    sd_set_log_callback([](sd_log_level_t level, const char* text, void* data) {
+        if (level >= SD_LOG_INFO || *static_cast<bool*>(data)) {
+            fputs(text, stderr);
+        }
+    }, &verbose);
+
+    std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> device(ggml_backend_cuda_init(0), ggml_backend_free);
+    if (!device) {
+        fprintf(stderr, "sdcpp-te: CUDA backend unavailable, using CPU\n");
+        device.reset(sd_backend_cpu_init());
     }
-    if (!backend) {
-        printf("sdcpp-te: no backend available\n");
+    if (!device) {
+        fprintf(stderr, "sdcpp-te: no backend available\n");
         return 1;
     }
 
+    // A standalone TE has no DiT keys from which to infer the H3 naming rules.
+    constexpr SDVersion version = VERSION_MINIMAX_H3;
     ModelLoader loader;
-    fprintf(stderr, "sdcpp-te: loading %s\n", model.c_str());
-    if (!loader.init_from_file_and_convert_name(model, "text_encoders.llm.")) {
-        printf("sdcpp-te: load failed: %s\n", model.c_str());
+    if (!loader.init_from_file_and_convert_name(model, "text_encoders.llm.", version)) {
         return 1;
     }
-    fprintf(stderr, "sdcpp-te: loader ok\n");
-    {
-        auto names = loader.get_tensor_names();
-        fprintf(stderr, "sdcpp-te: %zu tensors", names.size());
-        for (size_t i = 0; i < names.size() && i < 5; i++) {
-            fprintf(stderr, "%s%s", i == 0 ? " e.g. " : ",", names[i].c_str());
+    const auto& tensors = loader.get_tensor_storage_map();
+    constexpr const char* vision_prefix = "text_encoders.llm.visual.";
+    size_t vision_count = 0;
+    for (const auto& [name, storage] : tensors) {
+        if (starts_with(name, vision_prefix)) {
+            ++vision_count;
         }
-        fprintf(stderr, "\n");
     }
-    auto& tensor_storage_map = loader.get_tensor_storage_map();
+    fprintf(stderr, "sdcpp-te: %s catalog: %zu tensors, %zu visual\n",
+            sd_version_name(version), tensors.size(), vision_count);
 
     TokenizerConfig tokcfg(tokenizer_path.c_str());
-    fprintf(stderr, "sdcpp-te: tokcfg ok\n");
+    // The manager clears the tensor descriptors when releasing its buffers.
+    // Destroy it before freeing the runner context that owns the descriptors.
+    std::unique_ptr<LLMEmbedder> embedder;
     auto model_manager = std::make_shared<ModelManager>();
-    fprintf(stderr, "sdcpp-te: model_manager ok\n");
-    std::shared_ptr<LLMEmbedder> embedder;
+    auto backend = device.get();
     try {
-    embedder = std::make_shared<LLMEmbedder>(backend,
-                                                 tensor_storage_map,
-                                                 VERSION_MINIMAX_H3,
-                                                 "",
-                                                 true,
-                                                 model_manager,
-                                                 tokcfg,
-                                                 true /*allow_missing_connector*/);
+        embedder = std::make_unique<LLMEmbedder>(backend, tensors, version, "", !image_paths.empty(),
+                                                 model_manager, tokcfg, true /*allow_missing_connector*/);
     } catch (const std::exception& e) {
-        fprintf(stderr, "sdcpp-te: embedder ctor threw: %s\n", e.what());
+        fprintf(stderr, "sdcpp-te: %s\n", e.what());
         return 1;
     }
-    fprintf(stderr, "sdcpp-te: embedder ok\n");
+    const auto& config = embedder->llm->config;
+    if (tap >= config.num_layers) {
+        fprintf(stderr, "sdcpp-te: raw tap %d is outside the text blocks\n", tap);
+        return 1;
+    }
+    if (!image_paths.empty()) {
+        if (!embedder->supports_prompt_images()) {
+            fprintf(stderr, "sdcpp-te: reference images require a compatible vision tower\n");
+            return 1;
+        }
+        fprintf(stderr, "sdcpp-te: %d vision blocks; DeepStack tap indices:", config.vision.num_layers);
+        for (int index : config.vision.deepstack_visual_indexes) {
+            fprintf(stderr, " %d", index);
+        }
+        fputc('\n', stderr);
+    }
 
-    if (!model_manager->set_loader(loader)) {
+    if (!model_manager->set_loader(std::move(loader))) {
         printf("sdcpp-te: set_loader failed\n");
         return 1;
     }
-    fprintf(stderr, "sdcpp-te: set_loader ok\n");
     if (!model_manager->register_runner_params(ModelComponent::Conditioner,
                                                *embedder,
                                                ModelManager::ResidencyMode::ParamBackend,
@@ -134,17 +148,11 @@ int main(int argc, char** argv) {
         printf("sdcpp-te: register TE tensors failed\n");
         return 1;
     }
-    fprintf(stderr, "sdcpp-te: register ok\n");
-    // NOTE: validate_registered_tensors() has a silent-false path (null states)
-    // and our Comfy-format TE trips it while register+compute are fine.
-    // Skipped on purpose: missing pieces fail loudly at compute with names.
     if (!model_manager->validate_registered_tensors()) {
-        fprintf(stderr, "sdcpp-te: validate warn (ignored, compute will verify)\n");
+        return 1;
     }
-    fprintf(stderr, "sdcpp-te: registered\n");
 
-    embedder->dump_tap      = tap;
-    embedder->dump_tap_path = out;
+    embedder->raw_tap = tap;
     std::vector<sd::Tensor<float>> ref_images;
     ref_images.reserve(image_paths.size());
     for (const auto& image_path : image_paths) {
@@ -166,11 +174,28 @@ int main(int argc, char** argv) {
     if (!ref_images.empty()) {
         params.ref_images = &ref_images;
     }
-    SDCondition cond =
-        embedder->get_learned_condition(threads, params);
-    (void)cond;
-    if (!fs::exists(out)) {
-        printf("sdcpp-te: dump missing: %s\n", out.c_str());
+    auto cond = embedder->get_learned_condition(threads, params);
+    embedder->llm->runner_end();
+    const auto& hidden = cond.c_crossattn;
+    if (hidden.empty() || !std::all_of(hidden.values().begin(), hidden.values().end(),
+                                       [](float value) { return std::isfinite(value); })) {
+        fprintf(stderr, "sdcpp-te: encoding produced no finite hidden tensor\n");
+        return 1;
+    }
+
+    std::ofstream data(out, std::ios::binary);
+    data.write(reinterpret_cast<const char*>(hidden.data()), hidden.numel() * sizeof(float));
+    data.close();
+    if (!data) {
+        fprintf(stderr, "sdcpp-te: cannot write %s\n", out.c_str());
+        return 1;
+    }
+    std::ofstream meta(out + ".json");
+    meta << "{\"n_tokens\":" << hidden.shape()[1] << ",\"hidden\":" << hidden.shape()[0]
+         << ",\"tap\":" << tap << ",\"arch\":\"qwen3vl\"}\n";
+    meta.close();
+    if (!meta) {
+        fprintf(stderr, "sdcpp-te: cannot write %s.json\n", out.c_str());
         return 1;
     }
     printf("sdcpp-te: wrote %s (+ .json)\n", out.c_str());

@@ -1983,12 +1983,8 @@ struct LLMEmbedder : public Conditioner {
     std::shared_ptr<T5Runner> byt5;
     std::shared_ptr<PH3ImageTextConnectorRunner> ph3_connector;
 
-    // Tap-hidden dump for external projection (GGUF-eco TE, e.g. celeb-mlp).
-    // dump_tap >= 0: out_layers forced to {dump_tap + 1} (1-based), connector
-    // skipped, raw hidden saved to dump_tap_path (fp32 LE [n_token, hidden])
-    // plus a .json sidecar. -1 = off (default, zero behavior change).
-    int dump_tap = -1;
-    std::string dump_tap_path;
+    // External projection takes a single raw H3 tap, before token weighting.
+    int raw_tap = -1;
     bool allow_missing_connector_ = false;
 
     bool supports_prompt_images() const override {
@@ -2403,6 +2399,17 @@ struct LLMEmbedder : public Conditioner {
         if (tokens.empty()) {
             return {};
         }
+        if (raw_tap >= 0 && sd_version_is_minimax_h3(version)) {
+            std::string ids;
+            for (int token : tokens) {
+                ids += " " + std::to_string(token);
+            }
+            LOG_VERBOSE("tap %d token ids:%s", raw_tap, ids.c_str());
+            for (const auto& grid : image_grids) {
+                LOG_VERBOSE("vision grid %dx%d at token %d (%d tokens)",
+                            grid.grid_h, grid.grid_w, grid.index, grid.size);
+            }
+        }
 
         sd::Tensor<int32_t> input_ids({static_cast<int64_t>(tokens.size())}, tokens);
         sd::Tensor<float> attention_mask;
@@ -2449,32 +2456,10 @@ struct LLMEmbedder : public Conditioner {
             LOG_ERROR("LLM prompt encoding failed");
             return {};
         }
-        if (dump_tap >= 0 && sd_version_is_minimax_h3(version)) {
-            // Save raw tap hidden for external projection; skip connector.
-            // Layout: fp32 LE [n_token, hidden] + .json sidecar.
-            int64_t n_tok = hidden_states.shape().size() > 1 ? hidden_states.shape()[1] : 1;
-            int64_t hid = hidden_states.shape()[0];
-            FILE* f = fopen(dump_tap_path.c_str(), "wb");
-            if (f) {
-                fwrite(hidden_states.data(), sizeof(float),
-                       (size_t)hidden_states.numel(), f);
-                fclose(f);
-                char meta[512];
-                snprintf(meta, sizeof(meta),
-                         "{\"n_tokens\":%lld,\"hidden\":%lld,\"tap\":%d,\"arch\":\"qwen3vl\"}",
-                         (long long)n_tok, (long long)hid, dump_tap);
-                FILE* jf = fopen((dump_tap_path + ".json").c_str(), "w");
-                if (jf) {
-                    fputs(meta, jf);
-                    fclose(jf);
-                }
-                LOG_INFO("dumped tap-%d hidden [%lld x %lld] to %s", dump_tap,
-                         (long long)n_tok, (long long)hid, dump_tap_path.c_str());
-            } else {
-                LOG_ERROR("cannot open dump path %s", dump_tap_path.c_str());
-                return {};
-            }
-        } else if (ph3_connector) {
+        if (raw_tap >= 0 && sd_version_is_minimax_h3(version)) {
+            return hidden_states;
+        }
+        if (ph3_connector) {
             hidden_states = ph3_connector->compute(n_threads, hidden_states);
             if (hidden_states.empty()) {
                 return {};
@@ -2640,9 +2625,8 @@ struct LLMEmbedder : public Conditioner {
             prompt_template_encode_start_idx = 0;
             // The final tap is normalized; LLMRunner exposes it at num_layers + 1.
             out_layers        = ph3_connector ? std::set<int>{13, 19, 25, 31, 37} : std::set<int>{50};
-            if (dump_tap >= 0) {
-                // External-projection dump: single raw tap, no connector.
-                out_layers = std::set<int>{dump_tap + 1};
+            if (raw_tap >= 0) {
+                out_layers = std::set<int>{raw_tap + 1};
             }
             prompt_attn_range = {0, 0};
 
@@ -2675,7 +2659,11 @@ struct LLMEmbedder : public Conditioner {
                 auto add_vision_outputs = [&](std::vector<sd::Tensor<float>> image_outputs,
                                               int grid_h,
                                               int grid_w) {
-                    GGML_ASSERT(image_outputs.size() == 4);
+                    if (image_outputs.size() != 4) {
+                        LOG_ERROR("MiniMax H3 expects four vision outputs (one main and three DeepStack), got %zu",
+                                  image_outputs.size());
+                        return false;
+                    }
                     prompt += "<|vision_start|>";
                     size_t marker_start = prompt.size();
                     prompt += "<|image_pad|><|vision_end|>";
