@@ -5,7 +5,7 @@
 //            --tap 24 --prompt "..." --out hidden.bin [--image ref.png]... [--threads N] [--verbose]
 //
 // Output: hidden.bin (fp32 LE [n_token, hidden]) + hidden.bin.json sidecar.
-// The hidden tensor is the raw tap output (no final norm); Python applies
+// Tap N is the input to zero-based decoder block N (no final norm). Python applies
 // the celeb-mlp projection (see te_sdcpp.apply_celeb_projection).
 #include <algorithm>
 #include <cmath>

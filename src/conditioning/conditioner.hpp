@@ -2626,7 +2626,8 @@ struct LLMEmbedder : public Conditioner {
             // The final tap is normalized; LLMRunner exposes it at num_layers + 1.
             out_layers        = ph3_connector ? std::set<int>{13, 19, 25, 31, 37} : std::set<int>{50};
             if (raw_tap >= 0) {
-                out_layers = std::set<int>{raw_tap + 1};
+                // The external tap numbers inputs, while the runner numbers completed blocks.
+                out_layers = std::set<int>{raw_tap};
             }
             prompt_attn_range = {0, 0};
 
@@ -2637,8 +2638,17 @@ struct LLMEmbedder : public Conditioner {
                 auto resize_for_vision = [&](const sd::Tensor<float>& image) {
                     int height = static_cast<int>(image.shape()[1]);
                     int width  = static_cast<int>(image.shape()[0]);
-                    int h_bar  = std::max(factor, static_cast<int>(std::round(static_cast<double>(height) / factor)) * factor);
-                    int w_bar  = std::max(factor, static_cast<int>(std::round(static_cast<double>(width) / factor)) * factor);
+                    auto round_to_grid = [&](int size) {
+                        if (raw_tap < 0) {
+                            return std::max(factor, static_cast<int>(std::round(static_cast<double>(size) / factor)) * factor);
+                        }
+                        // Comfy's Python round() picks the even grid index on ties.
+                        const int whole = size / factor;
+                        const int twice_remainder = 2 * (size % factor);
+                        return (whole + (twice_remainder > factor || (twice_remainder == factor && whole % 2 != 0))) * factor;
+                    };
+                    int h_bar = round_to_grid(height);
+                    int w_bar = round_to_grid(width);
                     resize_image_dims(height,
                                       width,
                                       h_bar,
@@ -2649,7 +2659,8 @@ struct LLMEmbedder : public Conditioner {
                                       RefImageResizeMode::AREA);
                     auto resized = sd::ops::interpolate(
                         image,
-                        std::vector<int64_t>{w_bar, h_bar, image.shape()[2], image.shape()[3]});
+                        std::vector<int64_t>{w_bar, h_bar, image.shape()[2], image.shape()[3]},
+                        raw_tap >= 0 ? sd::ops::InterpolateMode::Bilinear : sd::ops::InterpolateMode::Nearest);
                     for (int64_t i = 0; i < resized.numel(); ++i) {
                         resized[i] = std::clamp(resized[i], 0.f, 1.f) * 2.f - 1.f;
                     }

@@ -2084,6 +2084,10 @@ namespace LLM {
             if (config.normalize_input) {
                 x = ggml_ext_scale(ctx, x, std::sqrt(static_cast<float>(config.hidden_size)), true);
             }
+            // Tap zero is the input to the first decoder block.
+            if (!return_all_hidden_states && out_layers.size() == 1 && *out_layers.begin() == 0) {
+                return x;
+            }
             if (return_all_hidden_states) {
                 intermediate_outputs.push_back(x);
             }
