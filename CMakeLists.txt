@@ -96,6 +96,7 @@ endif()
 # general
 #option(SD_BUILD_TESTS                "sd: build tests"    ${SD_STANDALONE})
 option(SD_BUILD_EXAMPLES             "sd: build examples" ${SD_STANDALONE})
+option(SD_BUILD_TE_RUNTIME            "sd: build the standalone H3 TE runtime library" OFF)
 option(SD_WEBP                       "sd: enable WebP image I/O support" ${SD_WEBP_DEFAULT})
 option(SD_USE_SYSTEM_WEBP            "sd: link against system libwebp" OFF)
 option(SD_WEBM                       "sd: enable WebM video output support" ${SD_WEBM_DEFAULT})
@@ -113,6 +114,13 @@ option(SD_USE_SYSTEM_GGML            "sd: use system-installed GGML library" OFF
 option(SD_USE_UPSTREAM_GGML          "sd: build with upstream GGML instead of the patched GGML extensions" OFF)
 set(SD_GGML_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ggml" CACHE PATH "sd: ggml source directory (also supplies private headers for system ggml)")
 #option(SD_BUILD_SERVER               "sd: build server example"                           ON)
+
+if(SD_BUILD_TE_RUNTIME)
+    if(NOT SD_BUILD_EXAMPLES OR NOT SD_CUDA OR SD_BUILD_SHARED_LIBS)
+        message(FATAL_ERROR "SD_BUILD_TE_RUNTIME requires SD_BUILD_EXAMPLES, SD_CUDA, and a static stable-diffusion library")
+    endif()
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED true)

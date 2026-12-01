@@ -1985,6 +1985,7 @@ struct LLMEmbedder : public Conditioner {
 
     // External projection takes a single raw H3 tap, before token weighting.
     int raw_tap = -1;
+    double raw_tokenize_s = 0.0;
     bool allow_missing_connector_ = false;
 
     bool supports_prompt_images() const override {
@@ -2389,12 +2390,16 @@ struct LLMEmbedder : public Conditioner {
                                    spell_quotes, prompt_suffix, image_embeds, deepstack_image_embeds, image_grids, prepared)) {
             return {};
         }
+        const auto token_start_us = raw_tap >= 0 ? ggml_time_us() : 0;
         auto tokens_weights_mask = input_template == nullptr
                                        ? tokenize(prompt, prompt_attn_range, min_length, max_length, spell_quotes, prompt_suffix, image_embeds)
                                        : std::make_tuple(prepared.tokens, prepared.weights, prepared.mask);
         auto& tokens             = std::get<0>(tokens_weights_mask);
         auto& weights            = std::get<1>(tokens_weights_mask);
         auto& mask               = std::get<2>(tokens_weights_mask);
+        if (raw_tap >= 0) {
+            raw_tokenize_s = static_cast<double>(ggml_time_us() - token_start_us) / 1000000.0;
+        }
 
         if (tokens.empty()) {
             return {};
